@@ -1,0 +1,56 @@
+name: QQ version source probe
+
+# 临时探测：确认从 GitHub runner 的美国出口访问时，
+# `qq-web.cdn-go.cn`（按 DNS 分区的 CDN）与 `im.qq.com/proxy`（腾讯自家网关）
+# 哪个能拿到 QQ 官网最新版本。用完即删。
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - weq/qq-version-probe
+    paths:
+      - '.github/workflows/qq-version-probe.yml'
+      - 'scripts/probe-qq-sources.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 覆盖 WeQ 版本看门实际用到的三类地理位置：
+        # 美国（定时任务的默认区域）、欧洲、以及常被解析到日本节点的维度。
+        include:
+          - runner: ubuntu-latest
+            region: us (default)
+          - runner: ubuntu-24.04
+            region: us (pinned)
+          - runner: windows-latest
+            region: us windows
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Probe sources
+        shell: bash
+        run: node scripts/probe-qq-sources.mjs --rounds 5
+
+      - name: Show resolved region
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "### runner 信息" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            echo "runner: ${{ matrix.runner }}"
+            uname -a || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
