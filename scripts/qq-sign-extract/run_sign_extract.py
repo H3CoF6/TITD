@@ -64,34 +64,46 @@ def parse_list_files(out_dir: Path) -> list[dict]:
 
 
 def make_macos_table(lists: list[dict]) -> dict | None:
-    by_size: dict[int, list[dict]] = {}
+    """按函数/条数自动识别 macOS 三组列表（不同版本条数会变）。
+
+    同一函数同时构造的两组是 FGESDK 的 mode3 覆盖表 + mode2 基础表（较大者为
+    mode3）；独立的较大列表是 SecuritySignManager（7.0.6=152，6.9.x=99），
+    其余小列表是 freetype/业务列表或回调，仅在能贡献新命令时并入。
+    """
+    groups: dict[str, list[dict]] = {}
     for lst in lists:
-        by_size.setdefault(lst["count"], []).append(lst)
-    def pick(n: int):
-        cand = by_size.get(n) or []
-        return cand[0]["commands"] if len(cand) == 1 else None
-    m277 = pick(277)
-    m155 = pick(155)
-    if not m277 or not m155:
+        groups.setdefault(lst["func"], []).append(lst)
+    pairs = [g for g in groups.values()
+             if len(g) == 2 and min(x["count"] for x in g) >= 20]
+    if not pairs:
         return None
-    m152 = pick(152)
-    m101 = pick(101)
-    sign = set(m277) | set(m155)
-    if m152:
-        sign |= set(m152)
-    if m101:
-        sign |= set(m101)
-    mode3 = sorted(set(m277))
+    pair = max(pairs, key=lambda g: max(x["count"] for x in g))
+    mode3_list = max(pair, key=lambda x: x["count"])
+    base_list = min(pair, key=lambda x: x["count"])
+    mode3 = set(mode3_list["commands"])
+    sign = mode3 | set(base_list["commands"])
+    pair_funcs = {x["func"] for x in pair}
+    separate = [x for x in lists
+                if x["func"] not in pair_funcs and x["count"] >= 20]
+    security_count = callback_count = 0
+    if separate:
+        security = max(separate, key=lambda x: x["count"])
+        sign |= set(security["commands"])
+        security_count = security["count"]
+        callbacks = [x for x in separate
+                     if x is not security and x["count"] < security["count"]
+                     and set(x["commands"]) <= set(security["commands"])]
+        callback_count = max((x["count"] for x in callbacks), default=0)
     return {
-        "mode3": mode3,
-        "mode2": sorted(sign - set(mode3)),
+        "mode3": sorted(mode3),
+        "mode2": sorted(sign - mode3),
         "roles": {
-            "fg_277": len(m277), "fg_155": len(m155),
-            "security_152": len(m152) if m152 else 0,
-            "callback_101": len(m101) if m101 else 0,
+            "fg_mode3": mode3_list["count"],
+            "fg_mode2_base": base_list["count"],
+            "security": security_count,
+            "callback": callback_count,
         },
     }
-
 
 def extract_windows(asset: Path, out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -178,6 +190,8 @@ def extract_linux(asset: Path, out_dir: Path) -> dict:
     sign = read_lines(union_path)
     list_counts = {}
     for p in sorted(out_dir.glob("list_*.txt")):
+        if p.name == "list_union.txt":
+            continue
         list_counts[p.name] = len(read_lines(p))
     return {
         "status": "ok",
