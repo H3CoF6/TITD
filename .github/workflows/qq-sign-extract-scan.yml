@@ -1,0 +1,149 @@
+name: QQ sign extract scan
+
+# 全量扫描 Rodert/qq-versions 全部 release（五端）+ im.qq.com 最新安装包：
+# - plan：拉 release/assets，按五端筛选、去重，并补官网 pcConfig 最新包
+# - extract：ubuntu-latest 并发矩阵，每个包下载一次并离线跑对应提取脚本
+# - aggregate：汇总结果 CSV/JSON/Markdown，并上传 artifact
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - weq/qq-sign-extract-scan
+    paths:
+      - '.github/workflows/qq-sign-extract-scan.yml'
+      - 'scripts/qq-sign-extract/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qq-sign-extract-scan
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan assets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build scan matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/qq-sign-extract/plan_assets.py --out plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-plan
+          path: plan.json
+
+  extract:
+    name: Extract ${{ matrix.platform }} ${{ matrix.asset }}
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install extraction deps
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r scripts/qq-sign-extract/requirements.txt
+          if ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y p7zip-full
+          fi
+          python -c 'import capstone, numpy; print("capstone", capstone.__version__, "numpy", numpy.__version__)'
+
+      - name: Download installer
+        env:
+          URL: ${{ matrix.url }}
+          ASSET_NAME: ${{ matrix.asset }}
+          NEEDS_SIGN: ${{ matrix.needs_sign }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/job" "$RUNNER_TEMP/out"
+          asset="$RUNNER_TEMP/job/$ASSET_NAME"
+          url="$URL"
+          if [ "$NEEDS_SIGN" = "true" ]; then
+            signed=$(node scripts/qq-sign-extract/sign-qq-download.mjs "$url")
+            if [ -z "$signed" ]; then
+              echo "::error::签名下载地址为空: $ASSET_NAME"
+              exit 1
+            fi
+            url="$signed"
+          fi
+          curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 -o "$asset" "$url"
+          ls -lh "$asset"
+
+      - name: Run offline extraction
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ASSET_NAME: ${{ matrix.asset }}
+          SOURCE: ${{ matrix.source }}
+          VERSION: ${{ matrix.version }}
+          NEEDS_SIGN: ${{ matrix.needs_sign }}
+        run: |
+          set -euo pipefail
+          args=(
+            --asset "$RUNNER_TEMP/job/$ASSET_NAME"
+            --platform "$PLATFORM"
+            --asset-name "$ASSET_NAME"
+            --source "$SOURCE"
+            --version "$VERSION"
+            --out-dir "$RUNNER_TEMP/out"
+            --result-name "result-${{ matrix.id }}.json"
+          )
+          if [ "$NEEDS_SIGN" = "true" ]; then
+            args+=(--needs-sign)
+          fi
+          python scripts/qq-sign-extract/run_sign_extract.py "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.id }}
+          path: ${{ runner.temp }}/out/result-${{ matrix.id }}.json
+          if-no-files-found: warn
+
+  aggregate:
+    name: Aggregate results
+    needs: [plan, extract]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: results
+      - name: Aggregate
+        run: python scripts/qq-sign-extract/aggregate_results.py --results-dir results --out-dir out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sign-scan-results
+          path: out
+          if-no-files-found: warn
